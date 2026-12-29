@@ -6,14 +6,26 @@ use std::sync::LazyLock;
 
 use git_cliff_core::changelog::Changelog;
 use git_cliff_core::commit::Commit as CliffCommit;
-use git_cliff_core::config::Config as CliffConfig;
+use git_cliff_core::config::{Config as CliffConfig, Remote};
+use git_cliff_core::contributor::RemoteContributor;
 use git_cliff_core::release::Release as CliffRelease;
 
 use crate::commit::ConventionalCommit;
+use crate::forge::github::metadata::ReleaseAttribution;
+use crate::pr_notes::PackageNotes;
 use crate::version::PackageRelease;
 
-static CLIFF_CONFIG: LazyLock<CliffConfig> =
-    LazyLock::new(|| "".parse().expect("Failed to load git-cliff default config"));
+/// Added to the built-in bodies: a release forced by a dependency bump has no
+/// commits of its own, so this says which dependency caused it.
+const DEPENDENCY_UPDATE_NOTE: &str = include_str!("../templates/dependency-update.tera");
+const DEPENDENCY_UPDATE_MARKER: &str = "{# dependency-update #}";
+
+/// PR-comment release notes (`extra.release_notes`), above the commit groups.
+const RELEASE_NOTES_SECTION: &str = include_str!("../templates/release-notes.tera");
+const RELEASE_NOTES_MARKER: &str = "{# release-notes #}";
+
+/// git-cliff's default body, vendored to hold the markers.
+const CHANGELOG_BODY: &str = include_str!("../templates/changelog-body.tera");
 
 /// Compare/PR links use `extra.repo_url`/`extra.tag`/`extra.previous_tag` so they
 /// point at real tag names, not the bare version. Contributor credits are derived
@@ -21,22 +33,27 @@ static CLIFF_CONFIG: LazyLock<CliffConfig> =
 /// skipped by the commit parsers (e.g. `chore(deps)` bumps).
 const GITHUB_GROUPED_BODY: &str = include_str!("../templates/github-release-body.tera");
 
-/// Parsed once; the remote/token is set on the clone per release.
-static GITHUB_CLIFF_CONFIG: LazyLock<CliffConfig> = LazyLock::new(|| {
+/// git-cliff's default config with one of our bodies, its markers filled in.
+fn cliff_config(body: &str) -> CliffConfig {
     let mut config: CliffConfig = "".parse().expect("Failed to load git-cliff default config");
-    config.changelog.body = GITHUB_GROUPED_BODY.to_string();
+    config.changelog.body = body
+        .replace(DEPENDENCY_UPDATE_MARKER, DEPENDENCY_UPDATE_NOTE.trim_end())
+        .replace(RELEASE_NOTES_MARKER, RELEASE_NOTES_SECTION.trim_end());
     config
-});
+}
+
+static CLIFF_CONFIG: LazyLock<CliffConfig> = LazyLock::new(|| cliff_config(CHANGELOG_BODY));
+
+/// Parsed once; the GitHub remote is set on the clone per release.
+static GITHUB_CLIFF_CONFIG: LazyLock<CliffConfig> =
+    LazyLock::new(|| cliff_config(GITHUB_GROUPED_BODY));
 
 /// Uses the full commit SHA as the id because git-cliff matches commits to PRs by SHA.
 pub fn to_cliff_commits(commits: &[ConventionalCommit]) -> Vec<CliffCommit<'_>> {
     commits
         .iter()
         .map(|c| {
-            let id = c
-                .oid
-                .map(|o| o.to_string())
-                .unwrap_or_else(|| c.hash.clone());
+            let id = c.full_sha().unwrap_or_else(|| c.hash.clone());
             // git-cliff's default config filters unconventional subjects, which
             // would silently drop git-style reverts from rendered notes.
             CliffCommit::new(id, c.normalized_message())
@@ -45,87 +62,140 @@ pub fn to_cliff_commits(commits: &[ConventionalCommit]) -> Vec<CliffCommit<'_>> 
 }
 
 /// `template` overrides the default (grouped conventional) body.
-pub fn generate_release_notes(release: &PackageRelease, template: Option<&str>) -> Result<String> {
+pub fn generate_release_notes(
+    release: &PackageRelease,
+    template: Option<&str>,
+    notes: Option<&PackageNotes>,
+) -> Result<String> {
     let mut config = CLIFF_CONFIG.clone();
     if let Some(body) = template {
         config.changelog.body = body.to_string();
     }
-    render_changelog(config, plain_release(release))
+    render_changelog(config, plain_release(release, notes))
+}
+
+/// Flags commits whose line PR notes replace with `extra.replaced`; the built-in
+/// bodies skip them.
+fn release_commits<'a>(
+    release: &'a PackageRelease,
+    notes: Option<&PackageNotes>,
+) -> Vec<CliffCommit<'a>> {
+    let mut commits = to_cliff_commits(&release.commits);
+    for (cliff, commit) in commits.iter_mut().zip(&release.commits) {
+        let replaced = notes.is_some_and(|n| n.replaces(commit));
+        cliff.extra = Some(serde_json::json!({ "replaced": replaced }));
+    }
+    commits
 }
 
 /// Build a git-cliff release from ours, for offline (no-remote) rendering.
-fn plain_release(release: &PackageRelease) -> CliffRelease<'_> {
+fn plain_release<'a>(
+    release: &'a PackageRelease,
+    notes: Option<&PackageNotes>,
+) -> CliffRelease<'a> {
     CliffRelease {
         version: Some(release.next_version.to_string()),
-        commits: to_cliff_commits(&release.commits),
+        commits: release_commits(release, notes),
         timestamp: Some(chrono::Local::now().timestamp()),
         previous: Some(Box::new(CliffRelease {
             version: Some(release.current_version.to_string()),
             ..Default::default()
         })),
+        extra: Some(serde_json::json!({
+            "dependency_chain": &release.propagated_from,
+            "release_notes": notes.map(|n| &n.blocks),
+        })),
         ..Default::default()
     }
 }
 
-/// Where to fetch GitHub metadata (contributors, PR links) from.
+/// The GitHub repository a release belongs to, for the template context and links.
 pub struct GithubContext<'a> {
     pub owner: &'a str,
     pub repo: &'a str,
-    pub token: &'a str,
     /// GitHub Enterprise API base URL, if any.
     pub api_url: Option<&'a str>,
-    /// The release's HEAD commit SHA — lets git-cliff pick first-time contributors accurately (otherwise it over-reports).
+    /// The release's HEAD commit SHA.
     pub head_commit_id: Option<String>,
     /// The repo's web URL (`https://host/owner/repo`) for PR and compare links.
     pub web_url: &'a str,
 }
 
+impl GithubContext<'_> {
+    fn remote(&self) -> Remote {
+        Remote {
+            owner: self.owner.to_string(),
+            repo: self.repo.to_string(),
+            api_url: self.api_url.map(String::from),
+            ..Default::default()
+        }
+    }
+}
+
 /// `tag`/`previous_tag` are the real tag names, needed for a correct compare link
-/// with prefixed tags.
-///
-/// Must NOT be called from within a tokio runtime: `Changelog::new` spins up its
-/// own runtime and blocks.
+/// with prefixed tags. Without `attribution` the notes keep their grouping and
+/// compare link but credit no contributors or PRs.
 pub fn generate_release_notes_with_github(
     release: &PackageRelease,
     gh: &GithubContext,
+    attribution: Option<&ReleaseAttribution>,
     tag: &str,
     previous_tag: &str,
     template: Option<&str>,
+    notes: Option<&PackageNotes>,
 ) -> Result<String> {
-    use git_cliff_core::config::Remote;
+    let mut config = GITHUB_CLIFF_CONFIG.clone();
+    if let Some(body) = template {
+        config.changelog.body = body.to_string();
+    }
+    // Only feeds the `remote.github` template context; rendering stays offline.
+    config.remote.github = gh.remote();
 
-    let build_config = |offline: bool| {
-        let mut config = GITHUB_CLIFF_CONFIG.clone();
-        if let Some(body) = template {
-            config.changelog.body = body.to_string();
-        }
-        config.remote.offline = offline;
-        if !offline {
-            config.remote.github = Remote {
-                owner: gh.owner.to_string(),
-                repo: gh.repo.to_string(),
-                token: Some(secrecy::SecretString::new(gh.token.to_string())),
-                is_custom: true,
-                api_url: gh.api_url.map(String::from),
-                ..Default::default()
-            };
-        }
-        config
-    };
-    let build_release = || {
-        enriched_release(
-            release,
-            gh.head_commit_id.clone(),
-            gh.web_url,
-            tag,
-            previous_tag,
-        )
-    };
+    let mut cliff_release = enriched_release(
+        release,
+        gh.head_commit_id.clone(),
+        gh.web_url,
+        tag,
+        previous_tag,
+        notes,
+    );
+    if let Some(attribution) = attribution {
+        attribute(&mut cliff_release, attribution);
+    }
+    render_changelog(config, cliff_release)
+}
 
-    // On fetch failure, re-render offline so grouped notes and the compare link still come through, minus attribution.
-    match render_changelog(build_config(false), build_release()) {
-        Ok(notes) => Ok(notes),
-        Err(_) => render_changelog(build_config(true), build_release()),
+/// Copies the run's GitHub attribution into the fields templates read:
+/// `commit.remote` (and its deprecated `commit.github` alias) and `github.contributors`.
+fn attribute(release: &mut CliffRelease, attribution: &ReleaseAttribution) {
+    for commit in &mut release.commits {
+        let Some(found) = attribution.commits.get(&commit.id) else {
+            continue;
+        };
+        let pr = found.pull_request();
+        let contributor = RemoteContributor {
+            username: found.login.clone(),
+            pr_title: pr.map(|pr| pr.title.clone()),
+            pr_number: pr.map(|pr| pr.number),
+            pr_labels: pr.map(|pr| pr.labels.clone()).unwrap_or_default(),
+            is_first_time: found
+                .login
+                .as_ref()
+                .is_some_and(|login| attribution.first_time.contains(login)),
+        };
+        if !release
+            .github
+            .contributors
+            .iter()
+            .any(|c| c.username == contributor.username)
+        {
+            release.github.contributors.push(contributor.clone());
+        }
+        #[allow(deprecated)]
+        {
+            commit.github = contributor.clone();
+        }
+        commit.remote = Some(contributor);
     }
 }
 
@@ -137,37 +207,26 @@ fn enriched_release<'a>(
     web_url: &str,
     tag: &str,
     previous_tag: &str,
+    notes: Option<&PackageNotes>,
 ) -> CliffRelease<'a> {
     CliffRelease {
-        version: Some(release.next_version.to_string()),
-        commits: to_cliff_commits(&release.commits),
         commit_id: head_commit_id,
-        timestamp: Some(chrono::Local::now().timestamp()),
-        previous: Some(Box::new(CliffRelease {
-            version: Some(release.current_version.to_string()),
-            ..Default::default()
-        })),
         extra: Some(serde_json::json!({
             "repo_url": web_url,
             "tag": tag,
             "previous_tag": previous_tag,
+            "dependency_chain": &release.propagated_from,
+            "release_notes": notes.map(|n| &n.blocks),
         })),
-        ..Default::default()
+        ..plain_release(release, notes)
     }
 }
 
-/// git-cliff's `Changelog::new` `.expect()`s (panics) on a failed GitHub fetch, so
-/// we catch the unwind and return `Err` to let the caller fall back to plain notes.
-fn render_changelog(config: CliffConfig, release: CliffRelease) -> Result<String> {
-    let prev_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        Changelog::new(vec![release], config, None)
-    }));
-    std::panic::set_hook(prev_hook);
-
-    let changelog = built
-        .map_err(|_| anyhow::anyhow!("GitHub metadata fetch failed"))?
+fn render_changelog(mut config: CliffConfig, release: CliffRelease) -> Result<String> {
+    // git-cliff `.expect()`s its own remote fetch, and `GIT_CLIFF__*` env vars can enable one;
+    // attribution comes from `GitHubForge::release_attribution` instead.
+    config.remote.offline = true;
+    let changelog = Changelog::new(vec![release], config, None)
         .map_err(|e| anyhow::anyhow!("Failed to create changelog: {}", e))?;
 
     let mut output = Vec::new();
@@ -182,6 +241,7 @@ fn render_changelog(config: CliffConfig, release: CliffRelease) -> Result<String
 mod tests {
     use super::*;
     use crate::commit::BumpLevel;
+    use crate::test_fixtures::oc;
 
     /// GitHub commit↔PR matching is by full SHA, so the commit id must be the full OID, not the short hash.
     #[test]
@@ -205,30 +265,220 @@ mod tests {
         assert_eq!(cliff[0].id, sha);
     }
 
-    /// Safety net: a bogus-token fetch must become an `Err` via catch_unwind, never a crash.
-    #[test]
-    #[ignore = "makes a network call to api.github.com"]
-    fn github_enrichment_failure_is_caught_not_crashed() {
-        let release = PackageRelease {
+    const SHA: &str = "1234567890abcdef1234567890abcdef12345678";
+
+    fn release_with(
+        commits: Vec<ConventionalCommit>,
+        propagated_from: Option<&[&str]>,
+    ) -> PackageRelease {
+        PackageRelease {
             package_name: "p".into(),
             current_version: semver::Version::new(1, 0, 0),
             next_version: semver::Version::new(1, 1, 0),
             bump: BumpLevel::Minor,
-            commits: vec![],
+            commits,
             is_root: true,
-            propagated_from: None,
-        };
+            propagated_from: propagated_from
+                .map(|chain| chain.iter().map(|s| s.to_string()).collect()),
+        }
+    }
+
+    fn feat_commit() -> ConventionalCommit {
+        oc(SHA, "feat: add a thing")
+    }
+
+    fn github_notes(release: &PackageRelease, attribution: Option<&ReleaseAttribution>) -> String {
+        github_notes_with(release, attribution, None)
+    }
+
+    fn github_notes_with(
+        release: &PackageRelease,
+        attribution: Option<&ReleaseAttribution>,
+        notes: Option<&PackageNotes>,
+    ) -> String {
         let gh = GithubContext {
-            owner: "BowlingX",
-            repo: "super-release",
-            token: "definitely-not-a-valid-token",
+            owner: "o",
+            repo: "r",
             api_url: None,
             head_commit_id: None,
-            web_url: "https://github.com/BowlingX/super-release",
+            web_url: "https://github.com/o/r",
         };
+        generate_release_notes_with_github(
+            release,
+            &gh,
+            attribution,
+            "p/v1.1.0",
+            "p/v1.0.0",
+            None,
+            notes,
+        )
+        .unwrap()
+    }
+
+    fn pr_notes(bodies: &[&str], replaced: &[&str]) -> PackageNotes {
+        PackageNotes {
+            blocks: bodies
+                .iter()
+                .enumerate()
+                .map(|(i, body)| crate::pr_notes::NoteBlock {
+                    pr_number: i as i64 + 14,
+                    pr_title: String::new(),
+                    pr_url: String::new(),
+                    author: Some("bob".into()),
+                    comment_url: String::new(),
+                    body: body.to_string(),
+                })
+                .collect(),
+            replaced: replaced.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// PR notes render above the commit groups and replace their PR's commit lines.
+    #[test]
+    fn pr_notes_replace_their_commits_in_both_bodies() {
+        let kept = oc("abcdef1234567890abcdef1234567890abcdef12", "fix: keep me");
+        let release = release_with(vec![feat_commit(), kept], None);
+        let notes = pr_notes(
+            &["**Plugin API**: you can now …", "- Faster\n- Smaller"],
+            &[SHA],
+        );
+        let github = github_notes_with(&release, Some(&octocat_attribution(false)), Some(&notes));
+        // The replaced commit's author is still credited.
         assert!(
-            generate_release_notes_with_github(&release, &gh, "p/v1.1.0", "p/v1.0.0", None)
-                .is_err()
+            github.contains("### 👥 Contributors\n\n- @octocat"),
+            "{github}"
+        );
+
+        for rendered in [
+            generate_release_notes(&release, None, Some(&notes)).unwrap(),
+            github,
+        ] {
+            let section = rendered
+                .find("### ✍️ Release notes")
+                .unwrap_or_else(|| panic!("{rendered}"));
+            let first = rendered.find("**Plugin API**").unwrap();
+            let second = rendered.find("- Faster\n- Smaller").unwrap();
+            let kept_at = rendered
+                .find("Keep me")
+                .unwrap_or_else(|| panic!("{rendered}"));
+            assert!(rendered.find("## [1.1.0]").unwrap() < section, "{rendered}");
+            assert!(
+                section < first && first < second && second < kept_at,
+                "{rendered}"
+            );
+            assert!(
+                !rendered.contains("Add a thing"),
+                "replaced commit rendered:\n{rendered}"
+            );
+        }
+    }
+
+    /// Custom templates get every commit, flagged with `extra.replaced`.
+    #[test]
+    fn custom_templates_see_which_commits_pr_notes_replace() {
+        let kept = oc("abcdef1234567890abcdef1234567890abcdef12", "fix: keep me");
+        let release = release_with(vec![feat_commit(), kept], None);
+        let template = "{% for c in commits %}{{ c.message }}={{ c.extra.replaced }};{% endfor %}";
+        let rendered =
+            generate_release_notes(&release, Some(template), Some(&pr_notes(&["x"], &[SHA])))
+                .unwrap();
+        assert!(rendered.contains("add a thing=true;"), "{rendered}");
+        assert!(rendered.contains("keep me=false;"), "{rendered}");
+    }
+
+    /// No notes, no section: the generated notes are unchanged.
+    #[test]
+    fn empty_pr_notes_render_nothing() {
+        let release = release_with(vec![feat_commit()], None);
+        let none = generate_release_notes(&release, None, None).unwrap();
+        let empty = generate_release_notes(&release, None, Some(&PackageNotes::default())).unwrap();
+        assert_eq!(none, empty);
+        assert!(!none.contains("Release notes"), "{none}");
+        assert_eq!(
+            github_notes(&release, None),
+            github_notes_with(&release, None, Some(&PackageNotes::default()))
+        );
+    }
+
+    fn octocat_attribution(first_time: bool) -> ReleaseAttribution {
+        use crate::forge::github::metadata::{CommitAttribution, PullRequestRef};
+        ReleaseAttribution {
+            commits: [(
+                SHA.to_string(),
+                CommitAttribution {
+                    login: Some("octocat".into()),
+                    pull_requests: vec![PullRequestRef {
+                        number: 7,
+                        title: "Add a thing".into(),
+                        labels: vec![],
+                        merged_at: None,
+                    }],
+                },
+            )]
+            .into(),
+            first_time: if first_time {
+                ["octocat".to_string()].into()
+            } else {
+                Default::default()
+            },
+        }
+    }
+
+    /// Attribution is keyed by the commit's own SHA, so a commit is credited even
+    /// when its PR was merged under a different commit (rebase merges).
+    #[test]
+    fn attribution_credits_author_and_pr_of_each_commit() {
+        let notes = github_notes(
+            &release_with(vec![feat_commit()], None),
+            Some(&octocat_attribution(false)),
+        );
+        assert!(
+            notes.contains("by @octocat in [#7](https://github.com/o/r/pull/7)"),
+            "author/PR attribution missing:\n{notes}"
+        );
+    }
+
+    /// git-cliff only sees the release's own commits, which would make every author new.
+    #[test]
+    fn new_contributors_come_from_the_attribution() {
+        let release = release_with(vec![feat_commit()], None);
+
+        let returning = github_notes(&release, Some(&octocat_attribution(false)));
+        assert!(!returning.contains("New Contributors"), "{returning}");
+
+        let first = github_notes(&release, Some(&octocat_attribution(true)));
+        assert!(
+            first.contains("@octocat made their first contribution in [#7]"),
+            "{first}"
+        );
+    }
+
+    /// A dependency-only release names the dependency that forced it, above the compare link.
+    #[test]
+    fn dependency_only_release_says_which_dependency_changed() {
+        let release = release_with(vec![], Some(&["a", "b"]));
+        let note = "Released because its dependency `b` was updated (via `a` → `b`).";
+
+        let changelog = generate_release_notes(&release, None, None).unwrap();
+        assert!(changelog.contains(note), "{changelog}");
+
+        let github = github_notes(&release, None);
+        let note_at = github.find(note).unwrap_or_else(|| panic!("{github}"));
+        assert!(
+            note_at < github.find("**Full Changelog**").unwrap(),
+            "{github}"
+        );
+
+        let direct =
+            generate_release_notes(&release_with(vec![], Some(&["a"])), None, None).unwrap();
+        assert!(
+            direct.contains("Released because its dependency `a` was updated."),
+            "{direct}"
+        );
+        assert!(
+            !generate_release_notes(&release_with(vec![feat_commit()], None), None, None)
+                .unwrap()
+                .contains("Released because")
         );
     }
 
@@ -266,6 +516,7 @@ mod tests {
             "https://github.com/o/r",
             "pkg/v1.1.0",
             "pkg/v1.0.0",
+            None,
         );
         let notes = render_offline(cliff);
 
@@ -307,9 +558,7 @@ mod tests {
     }
 
     fn render_offline(release: CliffRelease) -> String {
-        let mut config = GITHUB_CLIFF_CONFIG.clone();
-        config.remote.offline = true;
-        render_changelog(config, release).unwrap()
+        render_changelog(GITHUB_CLIFF_CONFIG.clone(), release).unwrap()
     }
 
     /// Offline render of the github template for the given commits and
@@ -416,6 +665,7 @@ mod tests {
             "https://github.com/o/r",
             "pkg/v1.1.1",
             "pkg/v1.1.0",
+            None,
         );
         let notes = render_offline(cliff);
 
@@ -441,7 +691,7 @@ mod tests {
             is_root: false,
             propagated_from: None,
         };
-        let notes = generate_release_notes(&release, Some("CUSTOM v{{ version }}")).unwrap();
+        let notes = generate_release_notes(&release, Some("CUSTOM v{{ version }}"), None).unwrap();
         assert!(
             notes.contains("CUSTOM v1.1.0"),
             "custom template not applied:\n{notes}"

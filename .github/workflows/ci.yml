@@ -17,14 +17,27 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6.1.0
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2.9.3
       - run: cargo fmt -- --check
-      - run: cargo clippy -- -W clippy::all
+      - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  duplicates:
+    name: Duplicate code
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6.1.0
+      - uses: pnpm/action-setup@v5.0.0
+      - uses: actions/setup-node@v6.5.0
+        with:
+          node-version: '24.x'
+      - run: pnpm install --frozen-lockfile
+      # Fails above the threshold in .jscpd.json.
+      - run: pnpm cpd
 
   build:
     name: Build (${{ matrix.target }})
@@ -56,11 +69,11 @@ jobs:
             artifact: super-release-windows-x86_64
 
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v6.1.0
+      - run: |
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           key: ${{ matrix.target }}
 
@@ -77,7 +90,7 @@ jobs:
 
       - name: Install cross
         if: matrix.target == 'aarch64-unknown-linux-musl'
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@v2.88.0
         with:
           tool: cross
 
@@ -107,7 +120,7 @@ jobs:
           Compress-Archive -Path dist/super-release.exe -DestinationPath dist/${{ matrix.artifact }}.zip
           (Get-FileHash dist/${{ matrix.artifact }}.zip -Algorithm SHA256).Hash | Out-File dist/${{ matrix.artifact }}.zip.sha256
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ matrix.artifact }}
           path: |
@@ -119,11 +132,11 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@v6.1.0
+      - uses: actions/setup-node@v6.5.0
         with:
-          node-version: '24.x'
-      - uses: actions/download-artifact@v8
+          node-version: '26.x'
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: super-release-linux-x86_64
           path: dist

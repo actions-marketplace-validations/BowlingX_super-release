@@ -7,8 +7,10 @@ mod config;
 mod forge;
 mod git;
 mod notes;
+mod output;
 mod package;
 mod pm;
+mod pr_notes;
 mod preview;
 mod resolver;
 mod run;
@@ -22,6 +24,11 @@ use clap::Parser;
 use cli::Cli;
 use console::style;
 
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "predates the limit; split when next touched"
+)]
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
@@ -111,6 +118,12 @@ fn main() -> Result<()> {
         });
     }
 
+    // Before the HEAD branch gate, as a PR branch is usually not a configured
+    // release branch. Only a JSON plan is printed without packages.
+    if cli.preview && (cli.json || !packages.is_empty()) {
+        return run::run_preview(&cli, &repo, &repo_root, &cfg, &packages);
+    }
+
     if packages.is_empty() && skipped.is_empty() {
         if !quiet {
             printfl!("{}", style("No packages found.").yellow());
@@ -119,11 +132,7 @@ fn main() -> Result<()> {
     }
 
     if !quiet {
-        printfl!(
-            "{} Discovered {} package(s):",
-            style(">>").bold().blue(),
-            packages.len()
-        );
+        let _section = output::section(format!("Discovered {} package(s):", packages.len()));
         for pkg in packages.iter().chain(&skipped) {
             let path_display = if pkg.path.as_os_str().is_empty() {
                 ".".to_string()
@@ -162,26 +171,18 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Must run before the HEAD branch gate: a PR branch is usually not a configured release branch, and preview must not be gated out.
-    if cli.preview {
-        return run::run_preview(&cli, &repo, &repo_root, &cfg, &packages);
-    }
-
-    let branch_ctx = match config::resolve_branch_context(&repo, &cfg)? {
-        Some(ctx) => ctx,
-        None => {
-            let head = repo
-                .head()
-                .ok()
-                .and_then(|h| h.shorthand().ok().map(String::from));
-            let branch = head.as_deref().unwrap_or("HEAD");
-            printfl!(
-                "{} Branch '{}' is not configured for releases, skipping.",
-                style(">>").bold().yellow(),
-                style(branch).bold()
-            );
-            return Ok(());
-        }
+    let Some(branch_ctx) = config::resolve_branch_context(&repo, &cfg)? else {
+        let head = repo
+            .head()
+            .ok()
+            .and_then(|h| h.shorthand().ok().map(String::from));
+        let branch = head.as_deref().unwrap_or("HEAD");
+        printfl!(
+            "{} Branch '{}' is not configured for releases, skipping.",
+            style(">>").bold().yellow(),
+            style(branch).bold()
+        );
+        return Ok(());
     };
 
     if !cli.dry_run && !quiet {
@@ -198,17 +199,22 @@ fn main() -> Result<()> {
         } else {
             String::new()
         };
-        printfl!(
-            "{} Branch: {}{}",
-            style(">>").bold().blue(),
+        output::header(format_args!(
+            "Branch: {}{}",
             style(&branch_ctx.branch_name).bold(),
             style(channel_info).dim()
-        );
+        ));
         printfl!();
     });
 
-    let mut releases =
-        version::determine_releases(&repo, &repo_root, &packages, &cfg, &branch_ctx, true)?;
+    let mut releases = version::determine_releases(
+        &repo,
+        &repo_root,
+        &packages,
+        &cfg,
+        &branch_ctx,
+        version::Head::BranchTip,
+    )?;
 
     let skipped = run::apply_branch_package_filter(&mut releases, &branch_ctx);
     verbosefl!(verbose_mode, {
@@ -227,19 +233,14 @@ fn main() -> Result<()> {
     }
 
     if releases.is_empty() {
-        printfl!(
-            "{} {}",
-            style(">>").bold().blue(),
-            style("No releases needed. All packages are up to date.").green()
-        );
+        output::header(style("No releases needed. All packages are up to date.").green());
         return Ok(());
     }
 
-    printfl!(
-        "{} Release plan ({} package(s) to release):\n",
-        style(">>").bold().blue(),
+    output::header(format_args!(
+        "Release plan ({} package(s) to release):\n",
         releases.len()
-    );
+    ));
 
     for release in &releases {
         let bump_color = match release.bump {
@@ -257,7 +258,7 @@ fn main() -> Result<()> {
                 style(&release.current_version).dim(),
                 style(&release.next_version).bold().fg(bump_color),
                 style(&release.bump).fg(bump_color),
-                style(reason).cyan()
+                style(reason.join(" -> ")).cyan()
             );
         } else {
             printfl!(
@@ -296,15 +297,21 @@ fn main() -> Result<()> {
     }
     printfl!();
 
-    printfl!("{} Bumping package versions", style(">>").bold().blue());
-    let mut modified_files =
-        pkg_resolver.bump_versions(&repo_root, &packages, &releases, cli.dry_run)?;
+    // Before anything is mutated; shared by the changelog and github steps.
+    let release_meta =
+        run::fetch_release_metadata(&repo, &cfg, &branch_ctx, &releases, cli.dry_run);
+
+    let mut modified_files = {
+        let _section = output::section("Bumping package versions");
+        pkg_resolver.bump_versions(&repo_root, &packages, &releases, cli.dry_run)?
+    };
 
     let step_ctx = step::StepContext {
         repo_root: &repo_root,
         dry_run: cli.dry_run,
         branch: &branch_ctx,
         cfg: &cfg,
+        release_meta: release_meta.as_ref(),
     };
 
     for step_cfg in &cfg.steps {
@@ -319,23 +326,16 @@ fn main() -> Result<()> {
             continue;
         }
 
-        let p = match step::create_step(&step_cfg.name) {
-            Some(p) => p,
-            None => {
-                eprintln!(
-                    "{} Unknown step: {}",
-                    style("warning:").yellow().bold(),
-                    step_cfg.name
-                );
-                continue;
-            }
+        let Some(p) = step::create_step(&step_cfg.name) else {
+            eprintln!(
+                "{} Unknown step: {}",
+                style("warning:").yellow().bold(),
+                step_cfg.name
+            );
+            continue;
         };
 
-        printfl!(
-            "{} Running step: {}",
-            style(">>").bold().blue(),
-            style(p.name()).bold()
-        );
+        let _section = output::section(format!("Running step: {}", style(p.name()).bold()));
 
         let (filtered_packages, filtered_releases) =
             run::filter_for_step(step_cfg, &packages, &releases);
@@ -368,29 +368,28 @@ fn main() -> Result<()> {
         printfl!();
     }
 
-    printfl!(
-        "{} Finalizing git commit and tags",
-        style(">>").bold().blue()
-    );
-    run::finalize_git(
-        &repo_root,
-        &repo,
-        &cfg,
-        &releases,
-        &modified_files,
-        cli.dry_run,
-    )?;
+    {
+        let _section = output::section("Finalizing git commit and tags");
+        run::finalize_git(
+            &repo_root,
+            &repo,
+            &cfg,
+            &releases,
+            &modified_files,
+            cli.dry_run,
+        )?;
+    }
 
     // Publishes to external services (e.g. GitHub Releases) only after the commit and tags exist on the remote.
-    run::run_release_phase(
-        &repo_root,
-        &repo,
-        &cfg,
-        &branch_ctx,
-        &packages,
-        &releases,
-        cli.dry_run,
-    )?;
+    let release_ctx = step::ReleaseContext {
+        repo_root: &repo_root,
+        dry_run: cli.dry_run,
+        branch: &branch_ctx,
+        cfg: &cfg,
+        repo: &repo,
+        release_meta: release_meta.as_ref(),
+    };
+    run::run_release_phase(&release_ctx, &packages, &releases)?;
 
     if cli.dry_run {
         printfl!(

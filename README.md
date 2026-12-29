@@ -13,9 +13,11 @@ update `package.json` files, publish to npm, and create git tags -- across all p
 - Maintenance branches (`1.x`, `2.x`) with major-version capping
 - Changelog generation powered by [git-cliff](https://git-cliff.org/)
 - Auto-detects package manager (npm, yarn, pnpm)
+- npm staged publishing: stage releases from CI, approve them with 2FA
 - Configurable tag format templates
 - Build in steps: changelog, npm, exec
 - Global file dependencies and ignore patterns
+- Release notes drafted in PR comments (`@super-release release-notes`)
 - Idempotent: safe to rerun after partial failures
 - Dry-run mode with pretty, truncated output
 
@@ -89,6 +91,76 @@ version and rendered release notes (needs `pull-requests: write`):
     GITHUB_TOKEN: ${{ github.token }}
 ```
 
+The preview is evaluated against the PR's base branch. When PRs target an
+integration branch (say `develop`) that is later merged into the release branch,
+set `base` to the branch the release will actually run from:
+
+```yaml
+- uses: bowlingx/super-release@v1
+  with:
+    preview: true
+    base: main
+  env:
+    GITHUB_TOKEN: ${{ github.token }}
+```
+
+To use the next version in your own steps, set `plan: true`. The action then changes nothing, comments nowhere and puts
+the [release plan](#--json) into its `plan` output:
+
+```yaml
+- id: next
+  uses: bowlingx/super-release@v1
+  with:
+    plan: true
+    base: main
+- if: fromJSON(steps.next.outputs.plan).releases[0]
+  run: echo "$VERSION"
+  env:
+    VERSION: ${{ fromJSON(steps.next.outputs.plan).releases[0].next_version }}
+```
+
+To re-render the preview as soon as someone writes, edits or deletes an
+[`@super-release release-notes`](#release-notes-from-pr-comments) comment (instead of on the next push), add a
+comment-triggered job:
+
+```yaml
+name: Release notes preview
+on:
+  issue_comment:
+    types: [created, edited, deleted]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  preview:
+    # PR comments mentioning super-release now or before an edit; never its own comments.
+    if: >-
+      github.event.issue.pull_request &&
+      (contains(github.event.comment.body, '@super-release') ||
+       contains(github.event.changes.body.from, '@super-release')) &&
+      !contains(github.event.comment.body, '<!-- super-release:')
+    concurrency:
+      group: pr-preview-${{ github.event.issue.number }} # same group as your pull_request preview
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ github.event.issue.number }}/head # comment events check out the default branch
+          fetch-depth: 0
+      - uses: bowlingx/super-release@v1
+        with:
+          preview: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+```
+
+Comment events run with a **write** token even on pull requests from forks. This is fine with the prebuilt action: the
+preview only reads files and git history, keeps `template_file` inside the repository and refuses templates that call
+`get_env`. Never add steps to this job that build or run the pull request's code.
+
 ### Inputs
 
 | Input                           | Default               | Description                                            |
@@ -96,11 +168,20 @@ version and rendered release notes (needs `pull-requests: write`):
 | `github-token`                  | `${{ github.token }}` | Token for the GitHub API (releases, comments).         |
 | `dry-run`                       | `false`               | Show what would happen without making changes.         |
 | `preview`                       | `false`               | Post/update a PR preview comment instead of releasing. |
+| `plan`                          | `false`               | Output the release plan instead of releasing.          |
+| `since`                         |                       | [`--since`](#--since) commit for `preview` and `plan`. |
 | `config`                        |                       | Path to the config file (default `.release.yaml`).     |
 | `package`                       |                       | Filter to a specific package.                          |
+| `base`                          |                       | Base branch for `preview` and `plan` (default: PR's). |
 | `working-directory`             |                       | Repository root to operate on.                         |
 | `dangerously-skip-config-check` | `false`               | Skip config-schema validation.                         |
 | `args`                          |                       | Extra raw CLI flags (escape hatch).                    |
+
+### Outputs
+
+| Output | Description                                                                |
+|--------|----------------------------------------------------------------------------|
+| `plan` | With `plan: true`, the [release plan](#--json) as JSON. Otherwise not set. |
 
 **Requirements**
 
@@ -111,8 +192,9 @@ version and rendered release notes (needs `pull-requests: write`):
   any npm workflow: `actions/setup-node` with `registry-url` plus `NODE_AUTH_TOKEN`,
   or an `.npmrc`.
 
-Pin to a major with `@v1`; the action resolves the matching `:v1` image (latest
-1.x). For a fully pinned image, use the [Docker](#docker) usage with a `:X.Y.Z` tag.
+Pin to a major with `@v1`, which moves with every 1.x release. Every release of the action names its own image by
+version and digest, so an exact tag or commit of the action pins the image too. Releases up to `v1.18.1` still run the
+latest 1.x image.
 
 ## Docker
 
@@ -160,6 +242,8 @@ Options:
       --repo <OWNER/NAME>      GitHub repository for --preview (auto-detected)
       --base <BRANCH>          Base branch to evaluate --preview against
       --no-comment             With --preview, print Markdown instead of commenting
+      --json                   With --preview, print the release plan as JSON
+      --since <COMMIT>         With --preview, skip packages without news since then
   -p, --package <PACKAGE>      Filter to a specific package (for --show-next-version)
   -v, --verbose                Verbose output
       --dangerously-skip-config-check
@@ -199,16 +283,112 @@ release may differ after a squash-merge. Requires `pull-requests: write` permiss
 (`fetch-depth: 0`). A ready-to-use workflow lives in
 [`.github/workflows/pr-preview.yml`](.github/workflows/pr-preview.yml).
 
+#### `--json`
+
+Prints the preview as one line of JSON for scripts, and never comments. It needs no pull request, so it also works on a
+push to an integration branch:
+
+```bash
+super-release --preview --base main --json
+```
+
+```json
+{
+  "base": "main",
+  "head": "47504c2d1bfc18d3256fbe6d7c3df19a4689a540",
+  "releases": [
+    {
+      "package": "@acme/core",
+      "is_root": false,
+      "current_version": "0.8.0",
+      "next_version": "0.9.0",
+      "bump": "minor",
+      "tag": "@acme/core/v0.9.0",
+      "propagated_from": null,
+      "notes": "## [0.9.0] - 2026-12-08\n\n### 🚀 Features\n..."
+    }
+  ]
+}
+```
+
+- `releases` is empty when there is nothing to release.
+- `bump` is `major`, `minor` or `patch`.
+- `propagated_from` lists the dependency chain behind a release that no commit of its own caused, else it is `null`.
+- `notes` is the package's changelog section, or `null` when no `changelog` step covers it. With a token, it includes
+  the [notes from PR comments](#release-notes-from-pr-comments). Notes that fail to render are an error.
+
+New fields may be added, so ignore those you don't know.
+
+#### `--since`
+
+`--since <commit>` keeps only the packages that would still be released if that commit had been their last release. Their
+versions and notes stay those since the actual last release. Use it to skip a preview build when nothing relevant
+happened since the previous one:
+
+```bash
+super-release --preview --base main --json --since "$LAST_BUILD"
+```
+
+## Release notes from PR comments
+
+Release notes are generated from commit messages by default. To write them yourself, comment on the pull request:
+
+```markdown
+@super-release release-notes
+
+- New **plugin API**: register commands with `definePlugin()`
+- Startup is about 2× faster
+```
+
+The Markdown below the first line replaces the notes generated from that PR's commits, in the CHANGELOG.md and the
+GitHub release. Commits from other PRs keep their generated lines. Version bumps are unaffected.
+
+- **Targeting a package:** `@super-release release-notes@<package>` or `@super-release release-notes <package>`
+  (globs work, e.g. `release-notes @acme/*`) applies to that package only. A targeted comment beats an untargeted one.
+- **Newest wins:** of several directives on a PR, the one written or edited last counts. Deleting a comment drops it.
+  A directive with no text below it restores the generated notes.
+- **Several PRs in one release** (e.g. `develop` → `main`): each PR's notes are resolved on their own and combined.
+  Each commit belongs to the PR that merged it first. A release PR that carries other PRs' commits comes first as an
+  intro, then the rest in merge order.
+- **Who can write them:** only comments by owners, members and collaborators count (configurable via
+  [`release_notes`](#release_notes)). Comments stay editable after merge, so drive-by commenters must not reach a
+  release.
+- **Preview:** the [`--preview`](#--preview) comment shows the result and lists ignored directives. A comment that
+  triggered the preview gets 👀 when it was picked up and 😕 when it was ignored.
+
+The release run reads the comments through the GitHub API, so it needs `GITHUB_TOKEN` (with `pull-requests: read`).
+Without a token the notes come from the commits, as before. Custom templates (`template`/`template_file`) receive the
+notes as `extra.release_notes` (a list of `{ body, pr_number, pr_title, pr_url, author, comment_url }`). They still
+get every commit, with `commit.extra.replaced` set on the ones the notes replace, so a template that ignores PR notes
+renders as before:
+
+```jinja
+{% for note in extra.release_notes %}
+{{ note.body }}
+{% endfor %}
+{% for group, commits in commits | filter(attribute="extra.replaced", value=false) | group_by(attribute="group") %}
+…
+{% endfor %}
+```
+
+Known limit: squash-merging the release PR (`develop` → `main`) leaves a single commit, so only the release PR's own
+notes apply. Use a merge commit for release PRs.
+
 ## How It Works
 
 1. **Discover packages** -- finds all directories with a `package.json` (respects `.gitignore`)
 2. **Resolve tags** -- finds the latest release tag per package (filtered by branch context, only reachable from HEAD)
-3. **Walk commits** -- only analyzes commits since the oldest tag (not the entire history)
+3. **Walk commits** -- only analyzes commits not yet released for every package (not the entire history); a
+   package's unreleased commits are those not reachable from its latest tag, so merged branches are handled
 4. **Associate commits to packages** -- maps changed files to their owning package (respects `dependencies` and `ignore`
    config)
 5. **Calculate versions** -- determines bump levels from conventional commits
 6. **Run steps** -- changelog, npm publish, exec commands
 7. **Git finalize** -- commits modified files, creates tags, optionally pushes
+
+In GitHub Actions (and Gitea/Forgejo Actions), GitLab CI and Azure Pipelines, each output section (discovered
+packages, version bumps, every step including its forwarded command output, git finalize, publishing releases) is
+printed as a collapsible log group. The release plan and the final result stay visible.
 
 ## Conventional Commits
 
@@ -456,6 +636,7 @@ steps:
       publish_args: ['--otp=123456']
       package_manager: yarn # force specific PM (default: auto-detect)
       check_registry: true # check if version exists before publishing (default: true)
+      staged: false # stage for maintainer approval instead of publishing (default: false)
 
   - name: exec
     packages: ['my-rust-lib']
@@ -482,8 +663,12 @@ Both the `changelog` and `github` steps accept a custom [git-cliff](https://git-
 (`template` inline, or `template_file` as a repo-root-relative path; the file wins if both are set). The
 `github` template additionally has GitHub data available — `commit.remote.username` / `commit.remote.pr_number`
 for `@author` and PR links, `github.contributors` (with `is_first_time`) for a "New Contributors" section, and
-`extra.repo_url` / `extra.tag` / `extra.previous_tag` for the compare link. Defaults: the grouped conventional
-changelog for `changelog`, and that plus GitHub attribution for `github`.
+`extra.repo_url` / `extra.tag` / `extra.previous_tag` for the compare link. GitHub data is looked up per released
+commit, so commits landed by a rebase merge link to their PR too, and an author counts as new when their only commits
+are the ones released in this run. Both templates get `extra.dependency_chain` for a release forced by a dependency
+bump: the packages that caused it, root cause first (`null` for a release with its own commits). Defaults: the grouped
+conventional changelog for `changelog`, and that plus GitHub attribution for `github`; both add a line to a
+dependency-only release naming the dependency that changed.
 
 Each step can be scoped:
 
@@ -492,12 +677,27 @@ Each step can be scoped:
 - **`branches`** -- glob patterns for branch names this step runs on. If empty, the step runs on all branches.
   For example, `branches: ["main"]` ensures a step only runs on the main branch.
 
-| Step        | Prepare/Publish                                        | Release (after tags are pushed)                          |
-| ----------- | ------------------------------------------------------ | -------------------------------------------------------- |
-| `changelog` | Generates/updates changelog per package (parallel)     | --                                                       |
-| `npm`       | Publishes packages (parallel within dependency levels) | --                                                       |
-| `exec`      | Runs custom shell command per package                  | --                                                       |
-| `github`    | --                                                     | Creates a GitHub Release per package with its notes + assets |
+| Step        | Prepare/Publish                                                  | Release (after tags are pushed)                              |
+| ----------- | ---------------------------------------------------------------- | ------------------------------------------------------------ |
+| `changelog` | Generates/updates changelog per package (parallel)               | --                                                           |
+| `npm`       | Publishes or stages packages (parallel within dependency levels) | --                                                           |
+| `exec`      | Runs custom shell command per package                            | --                                                           |
+| `github`    | --                                                               | Creates a GitHub Release per package with its notes + assets |
+
+With `staged: true`, the `npm` step uses npm's [staged publishing](https://docs.npmjs.com/staged-publishing/):
+packages are uploaded to the registry's stage queue (`npm stage publish`, `pnpm stage publish`, or
+`yarn npm publish --staged`) and only go live once a maintainer approves them with 2FA, on npmjs.com or with the
+`stage approve` command the step prints. Staging needs no 2FA, so it works from CI with trusted publishing, whose
+settings can also allow staged publishes only. Requires npm 11.15+ (Node 22.14+), pnpm 11.3+ or yarn 4.16+; the step
+checks the version before publishing.
+
+- The step lists the staged versions in dependency order with their approve commands. Approve them in that order:
+  the registry does not check that a dependency is live, so a dependent approved first fails to install (or resolves
+  an older version of its dependency) until the dependency is approved too.
+- Releases are tagged once staged, since the version is already taken. If a maintainer rejects a staged version,
+  release a new version (or delete its tag to release the same one again).
+- Staging a package that does not exist on the registry yet publishes a public `0.0.0-stage` placeholder version.
+- The `github` step still creates its Releases right away, before the packages are approved.
 
 Package version bumps (`package.json`) happen automatically before steps run (part of core).
 Steps return the files they modified. The core git step stages exactly those files for the commit -- no `git add .`.
@@ -541,6 +741,21 @@ The git step:
 
 Tags are idempotent -- existing tags are skipped. The npm step checks the registry before publishing (`npm view`) and
 skips versions that already exist. Non-404 errors (auth, network) abort the release to prevent partial publishes.
+A publish the registry rejects as already published (`cannot publish over the previously published versions`) is also
+treated as skipped; this is how already-published private packages are detected when `npm view` has no read access,
+for example with trusted publishing and no `NODE_AUTH_TOKEN`. A version that is already staged
+(`cannot publish over previously staged version`) is skipped the same way and listed as awaiting approval: `npm view`
+cannot see staged versions, so a re-run only finds out when staging (or publishing) it again.
+
+#### `release_notes`
+
+[Release notes drafted in PR comments](#release-notes-from-pr-comments).
+
+```yaml
+release_notes:
+  pr_comments: true # read `@super-release release-notes` comments (needs GITHUB_TOKEN)
+  trusted_authors: [OWNER, MEMBER, COLLABORATOR] # GitHub author associations whose comments count
+```
 
 ## Monorepo Support
 
@@ -583,7 +798,9 @@ exclude:
 
 Packages that depend on each other (via `dependencies` or `devDependencies` in `package.json`) are published in
 dependency order. If `@acme/utils` depends on `@acme/core`, core is published first. Independent packages publish in
-parallel.
+parallel. If a package fails to publish, the packages depending on it at runtime (`dependencies` or
+`optionalDependencies`) are skipped, so none goes live pointing at a version that does not exist; the step fails, and a
+re-run publishes them.
 
 ### Global file dependencies
 
@@ -614,7 +831,7 @@ branches:
 
 ## Performance
 
-- **Tag-bounded history walk**: only walks commits since the oldest package tag
+- **Tag-bounded history walk**: only walks commits that are not behind every package's latest tag
 - **Single-pass commit collection**: commits fetched once, partitioned per package
 - **Reachable-only tags**: single revwalk to check tag reachability, stops early
 

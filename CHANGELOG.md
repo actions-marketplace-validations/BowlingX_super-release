@@ -1,5 +1,59 @@
 # Changelog
 
+## [1.19.0] - 2026-12-08
+
+### 🚀 Features
+
+- A machine-readable release plan with `--preview --json` and `--since`
+
+### 🚜 Refactor
+
+- Report the first package whose notes fail to render
+
+### ⚙️ Miscellaneous Tasks
+
+- Build the image before the release and pin the action to it
+## [1.18.1] - 2026-11-25
+
+### 🐛 Bug Fixes
+
+- Bound each package's release by tag ancestry, not walk position, added e2e tests, gh lockfiles (#83)
+## [1.18.0] - 2026-10-30
+
+### ✍️ Release notes
+
+- **Release notes from PR comments**: comment `@super-release release-notes` (or `release-notes@<package>`) on a pull request, followed by Markdown, to replace the notes generated from its commits in CHANGELOG.md and the GitHub release.
+- The release preview shows the result and refreshes when such a comment is added, edited or deleted.
+## [1.17.0] - 2026-10-30
+
+### 🚀 Features
+
+- Added support for `npm stage publish` (#61)
+## [1.16.0] - 2026-10-04
+
+### 🚀 Features
+
+- Added grouped output for supported platforms (#56)
+## [1.15.0] - 2026-10-03
+
+### 🚀 Features
+
+- Switched to GraphQL-API to pull attributions, added missing hint(s) for dependency bump only changelogs
+## [1.14.1] - 2026-10-03
+
+### 🐛 Bug Fixes
+
+- Fetch gh metadata once per release, forward error codes properly
+## [1.14.0] - 2026-09-16
+
+### 🚀 Features
+
+- Make (npm) release idempotent in cases of registry rejects with an already published version (#52)
+## [1.13.0] - 2026-09-07
+
+### 🚀 Features
+
+- Allow to set the `base` to simulate preview's against
 ## [1.12.2] - 2026-08-10
 
 ### 🐛 Bug Fixes

@@ -5,7 +5,9 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 use super::{ReleaseContext, Step, StepConfig, StepContext, parse_options};
-use crate::forge::{self, Forge, github::GitHubForge};
+use crate::forge::github::GitHubForge;
+use crate::forge::{self, Forge};
+use crate::git;
 use crate::notes::{GithubContext, generate_release_notes, generate_release_notes_with_github};
 use crate::package::Package;
 use crate::version::PackageRelease;
@@ -172,19 +174,13 @@ impl Step for GithubStep {
             .clone()
             .or_else(|| forge.api_base_uri(&gh_repo));
 
-        // Resolved once; runs outside any tokio runtime because git-cliff blocks on its own.
+        // Resolved once for all releases.
         let web_url = gh_repo.web_url();
         let gh = GithubContext {
             owner: &gh_repo.owner,
             repo: &gh_repo.repo,
-            token: &token,
             api_url: base_uri.as_deref(),
-            head_commit_id: ctx
-                .repo
-                .head()
-                .ok()
-                .and_then(|h| h.peel_to_commit().ok())
-                .map(|c| c.id().to_string()),
+            head_commit_id: git::head_sha(ctx.repo),
             web_url: &web_url,
         };
         let template = super::resolve_template(
@@ -249,16 +245,26 @@ fn build_plan(
     let prerelease = opts
         .prerelease
         .unwrap_or_else(|| ctx.branch.prerelease.is_some());
-    // Enrich with contributors/PR links; on a template error (both the online
-    // and offline render failed), fall back to the default plain notes.
-    let body = generate_release_notes_with_github(release, gh, &tag, &previous_tag, template)
-        .unwrap_or_else(|e| {
-            eprintln!(
-                "  [github] Warning: could not render release notes for {}, using plain notes: {}",
-                tag, e
-            );
-            generate_release_notes(release, None).unwrap_or_default()
-        });
+    // Looked up once before the steps ran (see `run::fetch_release_metadata`).
+    let meta = ctx.release_meta;
+    let pr_notes = meta.and_then(|m| m.notes_for(&release.package_name));
+    // Enrich with contributors/PR links; on a template error, fall back to the default plain notes.
+    let body = generate_release_notes_with_github(
+        release,
+        gh,
+        meta.map(|m| &m.attribution),
+        &tag,
+        &previous_tag,
+        template,
+        pr_notes,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!(
+            "  [github] Warning: could not render release notes for {}, using plain notes: {}",
+            tag, e
+        );
+        generate_release_notes(release, None, pr_notes).unwrap_or_default()
+    });
 
     forge::ReleasePlan {
         tag,
